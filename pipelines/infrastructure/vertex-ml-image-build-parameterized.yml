@@ -1,0 +1,284 @@
+parameters:
+- name: cloudbuildConfig
+  displayName: 'Cloud Build Configuration'
+  type: string
+  default: 'cloudbuild.yaml'
+  values:
+  - 'cloudbuild.yaml'
+  - 'cloudbuild-data-science.yaml'
+  - 'cloudbuild-ml-ops.yaml'
+  - 'cloudbuild-nlp.yaml'
+
+- name: cloudbuildFolder
+  displayName: 'Cloud Build Folder'
+  type: string
+  default: '.'
+  values:
+  - '.'
+  - './ml'
+  - './data-science'
+  - './ml-ops'
+
+- name: imageName
+  displayName: 'Image Name'
+  type: string
+  default: 'vertex-ml'
+  values:
+  - 'vertex-ml'
+  - 'data-science'
+  - 'ml-ops'
+  - 'nlp'
+
+- name: repository
+  displayName: 'Artifact Registry Repository'
+  type: string
+  default: 'vertex-ml-images'
+  values:
+  - 'vertex-ml-images'
+  - 'data-science-images'
+  - 'ml-ops-images'
+  - 'nlp-images'
+
+- name: deployInfrastructure
+  displayName: 'Deploy Infrastructure'
+  type: boolean
+  default: true
+
+trigger:
+  branches:
+    include:
+    - main
+    - develop
+  paths:
+    include:
+    - docker/**
+    - cloudbuild*.yaml
+    - ci-cd/azure-pipelines/vertex-ml-image-build-parameterized.yml
+    - infra/envs/dev/cloud_build/**
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  - group: GCP_SANDBOX
+  - name: PROJECT_ID
+    value: 'prj-gft-vertexai-demo1'
+  - name: REGION
+    value: 'europe-west2'
+  - name: REPOSITORY
+    value: '${{ parameters.repository }}'
+  - name: IMAGE_NAME
+    value: '${{ parameters.imageName }}'
+  - name: CLOUDBUILD_CONFIG
+    value: '${{ parameters.cloudbuildConfig }}'
+  - name: CLOUDBUILD_FOLDER
+    value: '${{ parameters.cloudbuildFolder }}'
+  - name: TERRAFORM_FOLDER
+    value: 'infra/envs/dev/cloud_build'
+  - name: serviceAccount
+    value: "snbx-prod-bootstrap-0@snbx-prod-iac-core-0.iam.gserviceaccount.com"
+
+stages:
+- stage: Infrastructure
+  displayName: 'Deploy Infrastructure'
+  condition: eq('${{ parameters.deployInfrastructure }}', true)
+  jobs:
+  - job: DeployInfrastructure
+    displayName: 'Deploy Cloud Build Infrastructure'
+    steps:
+    # - script: |
+    #     echo "Installing Google Cloud SDK..."
+    #     curl https://sdk.cloud.google.com | bash
+    #     source ~/.bashrc
+    #     gcloud components update --quiet
+    #   displayName: 'Install Google Cloud SDK'
+
+    - script: |
+        echo "Authenticating with Google Cloud..."
+        echo "$(GCP_SA_KEY)" > gcp-key.json
+        gcloud auth activate-service-account --key-file=gcp-key.json
+        gcloud config set project $(PROJECT_ID)
+      displayName: 'Authenticate with GCP'
+      env:
+        GCP_SA_KEY: $(GCP_SA_KEY)
+
+    - script: |
+        echo "Installing Terragrunt..."
+        curl -fsSL https://github.com/gruntwork-io/terragrunt/releases/download/v0.45.0/terragrunt_linux_amd64 -o terragrunt
+        chmod +x terragrunt
+        sudo mv terragrunt /usr/local/bin/
+      displayName: 'Install Terragrunt'
+
+    - script: |
+        echo "Deploying Cloud Build infrastructure..."
+        cd $(TERRAFORM_FOLDER)
+        terragrunt init
+        terragrunt plan
+        terragrunt apply -auto-approve
+      displayName: 'Deploy Infrastructure'
+      env:
+        GCP_SA_KEY: $(GCP_SA_KEY)
+
+- stage: Build
+  displayName: 'Build Image'
+  dependsOn: Infrastructure
+  condition: eq('${{ parameters.deployInfrastructure }}', true)
+  jobs:
+  - job: BuildImage
+    displayName: 'Build and Deploy Image'
+    steps:
+    - task: UseDotNet@2
+      displayName: 'Use .NET Core'
+      inputs:
+        version: '6.x'
+
+    - task: NodeTool@0
+      displayName: 'Use Node.js'
+      inputs:
+        versionSpec: '18.x'
+
+    # - script: |
+    #     echo "Installing Google Cloud SDK..."
+    #     curl https://sdk.cloud.google.com | bash
+    #     source ~/.bashrc
+    #     gcloud components update --quiet
+    #   displayName: 'Install Google Cloud SDK'
+
+    - script: |
+        echo "Authenticating with Google Cloud..."
+        echo "$(GCP_SA_KEY)" > gcp-key.json
+        gcloud auth activate-service-account --key-file=gcp-key.json
+        gcloud config set project $(PROJECT_ID)
+      displayName: 'Authenticate with GCP'
+      env:
+        GCP_SA_KEY: $(GCP_SA_KEY)
+
+    - script: |
+        echo "Configuring Docker for Artifact Registry..."
+        gcloud auth configure-docker $(REGION)-docker.pkg.dev
+      displayName: 'Configure Docker'
+
+    - script: |
+        echo "Building Docker image locally for testing..."
+        docker build -f docker/Dockerfile.$(IMAGE_NAME) -t $(IMAGE_NAME):test .
+        docker run --rm $(IMAGE_NAME):test python -c "import google.cloud.aiplatform; import pandas; import numpy; print('Local test passed')"
+      displayName: 'Test Local Build'
+
+    - script: |
+        echo "Triggering Cloud Build..."
+        echo "Using config: $(CLOUDBUILD_CONFIG)"
+        echo "From folder: $(CLOUDBUILD_FOLDER)"
+        echo "Image: $(IMAGE_NAME)"
+        echo "Repository: $(REPOSITORY)"
+        gcloud builds submit --config $(CLOUDBUILD_CONFIG) $(CLOUDBUILD_FOLDER) --substitutions=_TAG=$(Build.BuildId),_REPOSITORY=$(REPOSITORY),_IMAGE_NAME=$(IMAGE_NAME)
+      displayName: 'Trigger Cloud Build'
+
+    - script: |
+        echo "Verifying image was built..."
+        gcloud artifacts docker images list $(REGION)-docker.pkg.dev/$(PROJECT_ID)/$(REPOSITORY)/$(IMAGE_NAME) --limit=5
+      displayName: 'Verify Build'
+
+    - script: |
+        echo "Testing built image..."
+        docker run --rm $(REGION)-docker.pkg.dev/$(PROJECT_ID)/$(REPOSITORY)/$(IMAGE_NAME):$(Build.BuildId) python -c "import sys; print('Image works!')"
+      displayName: 'Test Built Image'
+
+- stage: BuildNoInfra
+  displayName: 'Build Image (No Infrastructure)'
+  condition: eq('${{ parameters.deployInfrastructure }}', false)
+  jobs:
+  - job: BuildImageNoInfra
+    displayName: 'Build and Deploy Image (No Infrastructure)'
+    steps:
+    - task: UseDotNet@2
+      displayName: 'Use .NET Core'
+      inputs:
+        version: '6.x'
+
+    - task: NodeTool@0
+      displayName: 'Use Node.js'
+      inputs:
+        versionSpec: '18.x'
+
+    # - script: |
+    #     echo "Installing Google Cloud SDK..."
+    #     curl https://sdk.cloud.google.com | bash
+    #     source ~/.bashrc
+    #     gcloud components update --quiet
+    #   displayName: 'Install Google Cloud SDK'
+
+    - script: |
+        echo "Authenticating with Google Cloud..."
+        echo "$(GCP_SA_KEY)" > gcp-key.json
+        gcloud auth activate-service-account --key-file=gcp-key.json
+        gcloud config set project $(PROJECT_ID)
+      displayName: 'Authenticate with GCP'
+      env:
+        GCP_SA_KEY: $(GCP_SA_KEY)
+
+    - script: |
+        echo "Configuring Docker for Artifact Registry..."
+        gcloud auth configure-docker $(REGION)-docker.pkg.dev
+      displayName: 'Configure Docker'
+
+    - script: |
+        echo "Building Docker image locally for testing..."
+        docker build -f docker/Dockerfile.$(IMAGE_NAME) -t $(IMAGE_NAME):test .
+        docker run --rm $(IMAGE_NAME):test python -c "import google.cloud.aiplatform; import pandas; import numpy; print('Local test passed')"
+      displayName: 'Test Local Build'
+
+    - script: |
+        echo "Triggering Cloud Build..."
+        echo "Using config: $(CLOUDBUILD_CONFIG)"
+        echo "From folder: $(CLOUDBUILD_FOLDER)"
+        echo "Image: $(IMAGE_NAME)"
+        echo "Repository: $(REPOSITORY)"
+        gcloud builds submit --config $(CLOUDBUILD_CONFIG) $(CLOUDBUILD_FOLDER) --substitutions=_TAG=$(Build.BuildId),_REPOSITORY=$(REPOSITORY),_IMAGE_NAME=$(IMAGE_NAME)
+      displayName: 'Trigger Cloud Build'
+
+    - script: |
+        echo "Verifying image was built..."
+        gcloud artifacts docker images list $(REGION)-docker.pkg.dev/$(PROJECT_ID)/$(REPOSITORY)/$(IMAGE_NAME) --limit=5
+      displayName: 'Verify Build'
+
+    - script: |
+        echo "Testing built image..."
+        docker run --rm $(REGION)-docker.pkg.dev/$(PROJECT_ID)/$(REPOSITORY)/$(IMAGE_NAME):$(Build.BuildId) python -c "import sys; print('Image works!')"
+      displayName: 'Test Built Image'
+
+- stage: Deploy
+  displayName: 'Deploy to Vertex AI'
+  dependsOn: 
+  - Build
+  - BuildNoInfra
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - job: DeployToVertexAI
+    displayName: 'Deploy to Vertex AI'
+    steps:
+    - script: |
+        echo "Authenticating with Google Cloud..."
+        echo "$(GCP_SA_KEY)" > gcp-key.json
+        gcloud auth activate-service-account --key-file=gcp-key.json
+        gcloud config set project $(PROJECT_ID)
+      displayName: 'Authenticate with GCP'
+      env:
+        GCP_SA_KEY: $(GCP_SA_KEY)
+
+    - script: |
+        echo "Deploying sample pipeline to Vertex AI..."
+        cd ml/pipelines
+        python data_engineer_pipeline.py
+        echo "Pipeline compiled successfully!"
+      displayName: 'Deploy Sample Pipeline'
+
+    - script: |
+        echo "Build Summary:"
+        echo "Project: $(PROJECT_ID)"
+        echo "Repository: $(REPOSITORY)"
+        echo "Image: $(IMAGE_NAME)"
+        echo "Tag: $(Build.BuildId)"
+        echo "Full Image: $(REGION)-docker.pkg.dev/$(PROJECT_ID)/$(REPOSITORY)/$(IMAGE_NAME):$(Build.BuildId)"
+        echo "Cloud Build Config: $(CLOUDBUILD_CONFIG)"
+        echo "Cloud Build Folder: $(CLOUDBUILD_FOLDER)"
+      displayName: 'Build Summary' 

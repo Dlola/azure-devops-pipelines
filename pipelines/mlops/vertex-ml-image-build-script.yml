@@ -1,0 +1,142 @@
+parameters:
+- name: skipLocalBuild
+  displayName: 'Skip Local Build'
+  type: boolean
+  default: false
+- name: skipPush
+  displayName: 'Skip Push to Artifact Registry'
+  type: boolean
+  default: false
+- name: verbose
+  displayName: 'Verbose Output'
+  type: boolean
+  default: true
+- name: customTag
+  displayName: 'Custom Tag (optional)'
+  type: string
+  default: ''
+
+trigger:
+  branches:
+    include:
+    - main
+    - develop
+    - feat/*
+  paths:
+    include:
+    - docker/**
+    - scripts/build-vertex-ml-image.sh
+    - ci-cd/azure-pipelines/vertex-ml-image-build-script.yml
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  - group: GCP_SANDBOX
+  - name: PROJECT_ID
+    value: 'prj-gft-vertexai-demo1'
+  - name: REGION
+    value: 'europe-west2'
+  - name: REPOSITORY
+    value: 'ml-containers'
+  - name: IMAGE_NAME
+    value: 'vertex-ml'
+  - name: TAG
+    value: '$(Build.BuildId)'
+  - name: serviceAccount
+    value: "snbx-prod-bootstrap-0@snbx-prod-iac-core-0.iam.gserviceaccount.com"
+  - name: SKIP_LOCAL_BUILD
+    value: ${{ parameters.skipLocalBuild }}
+  - name: SKIP_PUSH
+    value: ${{ parameters.skipPush }}
+  - name: VERBOSE
+    value: ${{ parameters.verbose }}
+
+resources:
+  repositories:
+    - repository: templates
+      type: git
+      name: 'GCP Cloud Practice/Pipeline-Templates'
+      ref: refs/heads/cloud-identity-templates
+
+stages:
+- stage: Build
+  displayName: 'Build Vertex ML Image'
+  jobs:
+  - job: BuildImage
+    displayName: 'Build and Push Image'
+    steps:
+    - template: gcp/steps/step-download-gcp-sa-cred.yaml@templates
+      parameters:
+        name: downloadSecureFile
+        serviceAccount: ${{ variables.serviceAccount }}
+
+    - script: |
+        echo "Setting up environment variables..."
+        export PROJECT_ID="${{ variables.PROJECT_ID }}"
+        export REGION="${{ variables.REGION }}"
+        export REPOSITORY="${{ variables.REPOSITORY }}"
+        export IMAGE_NAME="${{ variables.IMAGE_NAME }}"
+        
+        # Handle custom tag if provided
+        if [ -n "${{ parameters.customTag }}" ]; then
+          export TAG="${{ parameters.customTag }}"
+        else
+          export TAG="${{ variables.TAG }}"
+        fi
+        
+        export SKIP_LOCAL_BUILD="${{ variables.SKIP_LOCAL_BUILD }}"
+        export SKIP_PUSH="${{ variables.SKIP_PUSH }}"
+        export VERBOSE="${{ variables.VERBOSE }}"
+        export GOOGLE_APPLICATION_CREDENTIALS="$(downloadSecureFile.secureFilePath)"
+        
+        echo "Build Configuration:"
+        echo "  Project ID: $PROJECT_ID"
+        echo "  Region: $REGION"
+        echo "  Repository: $REPOSITORY"
+        echo "  Image Name: $IMAGE_NAME"
+        echo "  Tag: $TAG"
+        echo "  Skip Local Build: $SKIP_LOCAL_BUILD"
+        echo "  Skip Push: $SKIP_PUSH"
+        echo "  Verbose: $VERBOSE"
+        
+        echo "Running Vertex ML Image Builder..."
+        ./scripts/build-vertex-ml-image.sh --verbose
+      displayName: 'Build Vertex ML Image'
+      env:
+        downloadSecureFile_secureFilePath: $(downloadSecureFile.secureFilePath)
+
+- stage: Deploy
+  displayName: 'Deploy Infrastructure (Optional)'
+  dependsOn: Build
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - job: DeployInfrastructure
+    displayName: 'Deploy Cloud Build Infrastructure'
+    steps:
+    - template: gcp/steps/step-download-gcp-sa-cred.yaml@templates
+      parameters:
+        name: downloadSecureFile
+        serviceAccount: ${{ variables.serviceAccount }}
+
+    - script: |
+        echo "Authenticating with Google Cloud..."
+        gcloud auth activate-service-account ${{ variables.serviceAccount }} --key-file=$(downloadSecureFile.secureFilePath)
+        export GOOGLE_APPLICATION_CREDENTIALS=$(downloadSecureFile.secureFilePath)
+        gcloud config set project $(PROJECT_ID)
+      displayName: 'Authenticate with GCP'
+
+    - script: |
+        echo "Installing Terragrunt..."
+        curl -fsSL https://github.com/gruntwork-io/terragrunt/releases/download/v0.45.0/terragrunt_linux_amd64 -o terragrunt
+        chmod +x terragrunt
+        sudo mv terragrunt /usr/local/bin/
+      displayName: 'Install Terragrunt'
+
+    - script: |
+        echo "Deploying Cloud Build infrastructure..."
+        cd infra/envs/dev/cloud_build
+        terragrunt init
+        terragrunt plan
+        terragrunt apply -auto-approve
+      displayName: 'Deploy Infrastructure' 

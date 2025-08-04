@@ -1,0 +1,164 @@
+trigger:
+  - master
+
+pool:
+  vmImage: ubuntu-22.04
+
+variables:
+  - group: GCP_SANDBOX
+  - name: GCS_NAME
+    value: 'snbx-prod-resman-man-0'
+  - name: serviceAccount
+    value: "snbx-prod-bootstrap-0@snbx-prod-iac-core-0.iam.gserviceaccount.com"
+  - name: BACKEND
+    value: 'snbx-prod-resman-man-0' # use appropriate backend value based on environment
+  - name: BACKEND_PREFIX_TEMPLATE
+    value: 'terraform/${owner}/${project_id}'
+  - name: GCP_MODULE_SSH
+    value: $[variables.GCP_MODULE_KEY]
+
+resources:
+  repositories:
+    - repository: templates
+      type: git
+      name: 'GCP Cloud Practice/Pipeline-Templates'
+      ref: refs/heads/cloud-identity-templates # Update to master after merge
+
+stages:
+  - stage: plan
+    jobs:
+    - job:
+      displayName: Plan
+      steps:
+        - template: gcp/steps/step-download-gcp-sa-cred.yaml@templates
+          parameters:
+            name: downloadSecureFile
+            serviceAccount: ${{ variables.serviceAccount }}
+
+        - script: |
+            set -e
+
+            # Authenticate Git
+            mkdir -p ~/.ssh && echo $(GCP_MODULE_SSH) | base64 -d > ~/.ssh/id_rsa
+            chmod 600 ~/.ssh/id_rsa
+            
+            # Start the SSH agent and add the key
+            eval "$(ssh-agent -s)" && ssh-add ~/.ssh/id_rsa
+
+            # Download GCP credentials
+            gcloud auth activate-service-account ${{ variables.serviceAccount }} --key-file=$(downloadSecureFile.secureFilePath)
+            export GOOGLE_APPLICATION_CREDENTIALS=$(downloadSecureFile.secureFilePath)
+
+            # Validate JSON
+            if ! jq empty projects.auto.tfvars.json; then
+              echo "Invalid JSON format in projects.auto.tfvars.json"
+              exit 1
+            fi
+
+           
+            # Loop through projects and keep the first project as the backend prefix
+            index=0
+            BACKEND_PREFIX=""
+            jq -c '.projects | to_entries[]' projects.auto.tfvars.json | while read project; do
+              echo "Processing project: $project"
+              project_id=$(echo $project | jq -r '.value.project_id')
+              owner=$(echo $project | jq -r '.value.labels.owner')
+              if [ "$index" -eq 0 ]; then
+                BACKEND_PREFIX=$(echo "${{ variables.BACKEND_PREFIX_TEMPLATE }}" | sed "s/{owner}/$owner/" | sed "s/{project_id}/$project_id/")
+              fi
+              echo "BACKEND_PREFIX: $BACKEND_PREFIX"
+              
+              echo "Generate backend.tf for project $project_id"
+              cat > backend.tf <<EOF
+            terraform {
+              backend "gcs" {
+                bucket = "${{ variables.BACKEND }}"
+                prefix = "$BACKEND_PREFIX"
+              }
+            }
+            EOF
+              
+              echo "Run init for project $project_id"
+              terraform init 
+              echo "Run plan for project $project_id"
+            
+              
+              terraform plan -lock-timeout=300s -out=$(System.DefaultWorkingDirectory)/plan.tfplan
+              terraform show -json $(System.DefaultWorkingDirectory)/plan.tfplan > $(System.DefaultWorkingDirectory)/tfplan_$project_id.json
+            done
+
+          env:
+            TF_VAR_google_oauth_client_id: $(google_oauth_client_id)
+            TF_VAR_google_oauth_client_secret: $(google_oauth_client_secret)
+
+        - publish: $(System.DefaultWorkingDirectory)/plan.tfplan
+          artifact: tfplan
+
+  - stage: waitForApproval
+    dependsOn: [plan]
+    jobs:
+    - job: waitForValidation
+      displayName: Wait for external validation  
+      pool: server    
+      timeoutInMinutes: 4320 # job times out in 3 days
+      steps:   
+      - task: ManualValidation@0
+        timeoutInMinutes: 1440 # task times out in 1 day
+        inputs:
+          onTimeout: 'quit'
+
+  - stage: apply
+    dependsOn: [waitForApproval]
+
+    jobs:
+    - job:
+      displayName: Apply
+      steps:
+        - download: current
+          artifact: tfplan
+        - template: gcp/steps/step-download-gcp-sa-cred.yaml@templates
+          parameters:
+            name: downloadSecureFile
+            serviceAccount: ${{ variables.serviceAccount }}
+
+        - script: |
+      
+            set -e
+
+            # Authenticate Git
+            mkdir -p ~/.ssh && echo $(GCP_MODULE_SSH) | base64 -d > ~/.ssh/id_rsa
+            chmod 600 ~/.ssh/id_rsa
+            
+            # Start the SSH agent and add the key
+            eval "$(ssh-agent -s)" && ssh-add ~/.ssh/id_rsa
+
+            # Download GCP credentials
+            gcloud auth activate-service-account ${{ variables.serviceAccount }} --key-file=$(downloadSecureFile.secureFilePath)
+            export GOOGLE_APPLICATION_CREDENTIALS=$(downloadSecureFile.secureFilePath)
+            
+            # Read variables from .tfvars.json file and set as BACKEND_PREFIX
+            project_id=$(jq -r '.projects | to_entries[] | select(.value.project_id) | .value.project_id' projects.auto.tfvars.json)
+            owner=$(jq -r '.projects | to_entries[] | .value.labels.owner' projects.auto.tfvars.json)
+            echo "BACKEND_PREFIX: ${{variables.BACKEND_PREFIX_TEMPLATE}}"
+            
+            echo "Generate backend.tf"
+            cat > backend.tf <<EOF
+            terraform {
+              backend "gcs" {
+                bucket = "${{ variables.BACKEND }}"
+                prefix = "$BACKEND_PREFIX"
+              }
+            }
+            EOF
+            
+            echo "Run apply"
+            terraform init
+            #terraform plan \
+            #  -var "google_oauth_client_id=$(google_oauth_client_id)" \
+            #  -var "google_oauth_client_secret=$(google_oauth_client_secret)" \
+            #    -out="/home/vsts/work/1/tfplan/plan.tfplan"
+            terraform apply -lock-timeout=600s -input=false "/home/vsts/work/1/tfplan/plan.tfplan" 
+            
+          env:
+            TF_VAR_google_oauth_client_id: $(google_oauth_client_id)
+            TF_VAR_google_oauth_client_secret: $(google_oauth_client_secret)

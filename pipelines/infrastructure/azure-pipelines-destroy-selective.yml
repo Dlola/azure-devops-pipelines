@@ -1,0 +1,114 @@
+trigger: none
+
+schedules:
+- cron: "0 20 * * 1-5" # Run Monday to Friday day at 8:00 PM (20:00) UTC. Adjust timezone if needed.
+  displayName: Weekday 8 PM Infrastructure Teardown
+  branches:
+    include:
+    - master
+  always: true
+
+pool:
+  vmImage: ubuntu-22.04
+
+variables:
+  - group: GCP_SANDBOX
+  - name: GCS_NAME
+    value: 'snbx-prod-resman-man-0'
+  - name: serviceAccount
+    value: "snbx-prod-bootstrap-0@snbx-prod-iac-core-0.iam.gserviceaccount.com"
+  - name: BACKEND
+    value: 'snbx-prod-resman-man-0' # use appropriate backend value based on environment
+  - name: BACKEND_PREFIX_TEMPLATE
+    value: 'terraform/${owner}/${project_id}'
+  - name: GCP_MODULE_SSH
+    value: $[variables.GCP_MODULE_KEY]
+  - name: DESTROY_TFVARS_FLAGS
+    value: '-var="dataplex_lakes_switch=false"'
+
+resources:
+  repositories:
+    - repository: templates
+      type: git
+      name: 'GCP Cloud Practice/Pipeline-Templates'
+      ref: refs/heads/cloud-identity-templates # Update to master after merge
+
+stages:
+  - stage: DestroyInfrastructure
+    displayName: Destroy Terraform Infrastructure
+    jobs:
+      - job: ProcessProjects
+        displayName: Destroy Selective Resources
+        steps:
+          # --- Authentication and Setup ---
+          - template: gcp/steps/step-download-gcp-sa-cred.yaml@templates
+            parameters:
+              name: downloadSecureFile
+              serviceAccount: ${{ variables.serviceAccount }}
+
+          - script: |
+              set -e
+
+              # Authenticate Git for private modules if any
+              mkdir -p ~/.ssh && echo $(GCP_MODULE_SSH) | base64 -d > ~/.ssh/id_rsa
+              chmod 600 ~/.ssh/id_rsa
+              eval "$(ssh-agent -s)" && ssh-add ~/.ssh/id_rsa
+
+              # Authenticate gcloud CLI with the downloaded SA key
+              gcloud auth activate-service-account ${{ variables.serviceAccount }} --key-file=$(downloadSecureFile.secureFilePath)
+              export GOOGLE_APPLICATION_CREDENTIALS=$(downloadSecureFile.secureFilePath) # Set for Terraform
+
+              echo "GCP Authentication successful."
+
+              # Validate projects.auto.tfvars.json existence and JSON format
+              if [ ! -f projects.auto.tfvars.json ]; then
+                echo "Error: projects.auto.tfvars.json not found in the repository root."
+                exit 1
+              fi
+              if ! jq empty projects.auto.tfvars.json; then
+                echo "Error: Invalid JSON format in projects.auto.tfvars.json"
+                exit 1
+              fi
+           
+              # Loop through projects and keep the first project as the backend prefix
+              index=0
+              BACKEND_PREFIX=""
+              jq -c '.projects | to_entries[]' projects.auto.tfvars.json | while read project; do
+                echo "Processing project: $project"
+                project_id=$(echo $project | jq -r '.value.project_id')
+                owner=$(echo $project | jq -r '.value.labels.owner')
+                if [ "$index" -eq 0 ]; then
+                  BACKEND_PREFIX=$(echo "${{ variables.BACKEND_PREFIX_TEMPLATE }}" | sed "s/{owner}/$owner/" | sed "s/{project_id}/$project_id/")
+                fi
+                echo "BACKEND_PREFIX: $BACKEND_PREFIX"
+                
+                echo "Generate backend.tf for project $project_id"
+                cat > backend.tf <<EOF
+              terraform {
+                backend "gcs" {
+                  bucket = "${{ variables.BACKEND }}"
+                  prefix = "$BACKEND_PREFIX"
+                }
+              }
+              EOF
+                
+                echo "Run init for project $project_id"
+                terraform init -lock-timeout=300s
+
+                echo "Running terraform plan"
+                terraform plan ${{ variables.DESTROY_TFVARS_FLAGS }} -out=plan.tfplan -lock-timeout=300s
+                # Check if the plan is empty (no changes to apply/destroy)
+                if ! terraform show -json plan.tfplan | jq -e '.resource_changes | length == 0'; then
+                  echo "Changes detected. Proceeding with destroy..."
+                  echo "Running terraform apply ..."
+                  terraform apply -lock-timeout=600s "plan.tfplan" 
+                else
+                  echo "No changes detected. Skipping apply."
+                fi
+              done
+            env:
+              TF_VAR_google_oauth_client_id: $(google_oauth_client_id)
+              TF_VAR_google_oauth_client_secret: $(google_oauth_client_secret)
+
+          - publish: $(System.DefaultWorkingDirectory)/plan.tfplan
+            artifact: tfplan
